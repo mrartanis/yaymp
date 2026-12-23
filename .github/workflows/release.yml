@@ -49,6 +49,22 @@ jobs:
 
       - name: Verify packaged MPV backend
         run: |
+          .venv/bin/python - <<'PY'
+          import re
+          from pathlib import Path
+          from app.infrastructure.playback.mpv_loader import load_mpv_module
+
+          library = Path("build/nuitka/YaYmp.app/Contents/MacOS/lib/libmpv.2.dylib")
+          player = load_mpv_module(str(library.resolve(strict=True))).MPV(config=False)
+          try:
+              version = player.mpv_version
+              print(f"Bundled {version}")
+              match = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
+              if not match or tuple(map(int, match.groups())) < (0, 42, 0):
+                  raise SystemExit("macOS requires libmpv 0.42.0+ for the CoreAudio fix")
+          finally:
+              player.terminate()
+          PY
           mkdir -p build/verify/{config,data,cache,logs}
           set +e
           QT_QPA_PLATFORM=offscreen \
@@ -267,6 +283,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "${RELEASE_TAG}" >/dev/null 2>&1 \
-            || gh release create "${RELEASE_TAG}" --title "${RELEASE_TAG}" --generate-notes
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            notes=$(awk -v tag="${RELEASE_TAG}" '
+              /^## / { if (found) exit; found = ($2 == tag); next }
+              found { print }
+            ' CHANGELOG.md)
+            args=(--generate-notes)
+            if [[ -n "$notes" ]]; then
+              args=(--notes "$notes")
+            fi
+            gh release create "${RELEASE_TAG}" --title "${RELEASE_TAG}" "${args[@]}"
+          fi
           gh release upload "${RELEASE_TAG}" dist/* --clobber

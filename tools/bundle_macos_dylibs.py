@@ -15,23 +15,35 @@ def _run_quiet(command: list[str]) -> None:
     subprocess.run(command, check=True)
 
 
-def _is_system_library(path: str) -> bool:
-    return (
-        path.startswith("/System/Library/")
-        or path.startswith("/usr/lib/")
-        or path.startswith("@")
-    )
+def _resolve_dependency(source: Path, name: str) -> Path:
+    if name.startswith("@loader_path/"):
+        return source.parent / name.removeprefix("@loader_path/")
+    if not name.startswith("@rpath/"):
+        return Path(name)
+
+    # Homebrew libraries can locate siblings relative to the original dylib.
+    # Resolve their run paths before flattening the tree into the app bundle.
+    for line in _run(["otool", "-l", str(source)]).splitlines():
+        if not line.strip().startswith("path "):
+            continue
+        rpath = line.strip().removeprefix("path ").rsplit(" (offset ", 1)[0]
+        directory = Path(rpath.replace("@loader_path", str(source.parent)))
+        candidate = directory / name.removeprefix("@rpath/")
+        if directory.is_absolute() and candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"Unable to resolve {name} referenced by {source}")
 
 
 def _linked_libraries(path: Path) -> list[str]:
-    lines = _run(["otool", "-L", str(path)]).splitlines()[1:]
+    # The first two lines are the filename and the dylib's own install name.
+    lines = _run(["otool", "-L", str(path)]).splitlines()[2:]
     libraries: list[str] = []
     for line in lines:
         stripped = line.strip()
         if not stripped:
             continue
-        library = stripped.split(" ", 1)[0]
-        if not _is_system_library(library):
+        library = stripped.rsplit(" (compatibility version ", 1)[0]
+        if not library.startswith(("/System/Library/", "/usr/lib/", "@executable_path/")):
             libraries.append(library)
     return libraries
 
@@ -47,44 +59,25 @@ def _copy_library(source: Path, target_dir: Path, target_name: str | None = None
 
 
 def bundle_dylibs(root_library: Path, target_dir: Path) -> None:
+    """Copy the libmpv dependency tree and make its links relative to the bundle."""
     target_dir.mkdir(parents=True, exist_ok=True)
-    root_target = _copy_library(root_library.resolve(), target_dir, target_name=root_library.name)
-    pending: deque[Path] = deque([root_target])
-    copied: dict[str, Path] = {str(root_library.resolve()): root_target}
+    pending = deque([(root_library.resolve(), root_library.name)])
     visited: set[Path] = set()
 
     while pending:
-        library = pending.popleft()
+        source, name = pending.popleft()
+        library = _copy_library(source, target_dir, target_name=name)
         if library in visited:
             continue
         visited.add(library)
 
-        for dependency in _linked_libraries(library):
-            dependency_path = Path(dependency).resolve()
-            target = _copy_library(
-                dependency_path,
-                target_dir,
-                target_name=Path(dependency).name,
-            )
-            copied[dependency] = target
-            if target not in visited:
-                pending.append(target)
-
-    bundled_names = {path.name for path in copied.values()}
-    for library in sorted(copied.values()):
-        _run_quiet(["install_name_tool", "-id", f"@loader_path/{library.name}", str(library)])
-        for dependency in _linked_libraries(library):
+        command = ["install_name_tool", "-id", f"@loader_path/{name}"]
+        for dependency in _linked_libraries(source):
+            dependency_path = _resolve_dependency(source, dependency).resolve(strict=True)
             dependency_name = Path(dependency).name
-            if dependency_name in bundled_names:
-                _run_quiet(
-                    [
-                        "install_name_tool",
-                        "-change",
-                        dependency,
-                        f"@loader_path/{dependency_name}",
-                        str(library),
-                    ]
-                )
+            pending.append((dependency_path, dependency_name))
+            command.extend(["-change", dependency, f"@loader_path/{dependency_name}"])
+        _run_quiet([*command, str(library)])
 
 
 def main() -> int:
